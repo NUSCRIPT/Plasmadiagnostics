@@ -1,0 +1,461 @@
+title: "Diasorin Analysis"
+output: html_document
+date: "2025-08-12"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+```{r, include=FALSE, echo=FALSE, message=FALSE, warning=FALSE}
+library(dplyr)
+library(stats)
+library(RColorBrewer)
+library(ggplot2)
+library(viridis)
+library(hrbrthemes)
+library(tidyverse)
+library(ggpubr)
+library(stats)
+library(lubridate)
+library(reshape2)
+library(pROC)
+library(gtsummary)
+library(readxl)
+library(caret)
+library(forcats)
+library(scales)
+library(tidyr)
+library(patchwork)
+
+#Import Files
+#Plasma_Data is from RedCap
+Plasma_data <- read_excel("~/Clinical Trials/Diasorin/Diasorin_data_010626.xlsx")
+cd_dataset <- read_excel("~/Projects/SCRIPT/cd_dataset.xlsx")
+SCRIPT_adjudication0625 <- read_excel("~/Clinical Trials/Diasorin/SCRIPT_adjudication0625.xlsx")
+micro_results_113026 <- read_excel("~/Clinical Trials/Diasorin/micro_results_113026.xlsx")
+```
+
+##Remove samples from non-intubated patients
+##Select samples with a valid result
+
+```{r}
+#Extract SCRIPT ID from Sample ID and create a new column for SCRIPT ID
+Plasma_data$pt_study_id <- substr(Plasma_data$Sample_ID, 1, 4)
+
+#Remove samples from non-intubated patients 
+Plasma_data <- subset(Plasma_data, pt_study_id < 3000)
+
+#view table of results
+table(Plasma_data$MeMed_Sample_Result)
+
+#select samples where valid assay result obtained
+df_with_valid_results <- subset(Plasma_data, MeMed_Sample_Result == "Equivocal" | MeMed_Sample_Result == "High Bacterial" | MeMed_Sample_Result == "High Viral" | MeMed_Sample_Result == "Moderate Bacterial" | MeMed_Sample_Result == "Moderate Viral") 
+```
+
+##Remove samples collected outside 48h window from BAL
+##Keep earliest sample from each patient
+
+```{r}
+#select variables from cd_dataset
+metadata <- cd_dataset %>% select(pt_study_id, edw_adm_age, bmi, gender, race, ethnicity, pt_category, pt_immunocomp, myocardial_infarction, diabetes, peripheral_vascular_disease, cerebrovascular_disease, congestive_heart_failure, dementia, rheumatic_disease, liver_disease, hemiplagia_or_paraplegia, chronic_pulmonary_disease, cancer, charlson_comorbidity_index, admission_datetime, index_icu_start, hospital_los_days, hosp_day, total_icu_los_days, discharge_disposition_name, discharge_datetime, icu_day, hd_flag, crrt_flag, temperature_avg, heart_rate_avg, mean_arterial_pressure_avg, norepinephrine_max, po2_fio2_ratio_avg, wbc_avg, crp_max, lactic_acid_max, d_dimer_max, ferritin_max, ldh_max, procalcitonin_max, nat_score, cumulative_nat_score, bal_barcode, bal_dt, pathogen_results, pathogen_virus, pathogen_bacteria, pathogen_fungi, viral_pathogen, amylase, bal_pct_neutro, bal_pct_lympho, bal_wbc_count, clin_impression_d78, clin_impression_d10, clin_impression_d14, episode_category, episode_etiology, non_pneu_control, non_pneu_infiltrate, non_pneu_infection, other_fever_leuk)
+
+#find time between BAL and blooddraw
+metadata$pt_study_id <- as.character(metadata$pt_study_id)
+
+df<- df_with_valid_results %>% left_join(metadata, by = "pt_study_id", relationship = "many-to-many") %>%
+mutate(diff = as.numeric(abs(difftime(Date_of_Blood_Sample_Collection, bal_dt, units = "days")))) %>%  group_by(Sample_ID, Date_of_Blood_Sample_Collection) %>% slice_min(diff, n = 1, with_ties = FALSE) %>% ungroup()
+
+#find samples that had < = 48 hours between BAL and blooddraw      
+df_2days <- subset(df, diff <= 2)
+
+#keep earliest sample for each patient
+library(dplyr)
+library(stringr)
+
+df <- tibble(sample_id = df_2days$Sample_ID) %>% mutate(patient_id = str_extract(sample_id, "^\\d{4}"), day = as.integer(str_extract(sample_id, "\\d{2}$")))
+earliest_df <- df %>% group_by(patient_id) %>% slice_min(day, n = 1, with_ties = FALSE) %>% ungroup()
+earliest_df
+
+df_2days <- df_2days[df_2days$Sample_ID %in% earliest_df$sample_id, ]
+```
+
+##Demographics of cohort
+
+```{r, include=FALSE, echo=FALSE, message=FALSE, warning=FALSE}
+#create Table 1 of demographics and outcomes
+list_of_labels <- list(amylase="BAL Fluid Amylase Level, U/L", edw_adm_age ="Age, years", bmi = "Body Mass Index, kg/m2", race="Race, n (%)", ethnicity="Ethnicity, n (%)", gender="Gender, n (%)", charlson_comorbidity_index= "Charlson Comorbidity Index", pt_immunocomp = "Immunocompromised", hosp_day = "Day of Hospitalization When BAL Was Performed", icu_day = "ICU Day When BAL Was Performed", total_icu_los_days = "Total ICU Length of Stay", cerebrovascular_disease = "Cerebrovascular Disease", chronic_pulmonary_disease = "Chronic Lung Disease", hospital_los_days = "Hospital Length of Stay", discharge_disposition_name = "Discharge Disposition", diabetes = "Diabetes", congestive_heart_failure = "Congestive Heart Failure")
+
+#make norepinephrine use binary y/n
+df_2days <- df_2days %>% mutate(Norepinephrine = case_when(norepinephrine_max > 0 ~ "Yes", norepinephrine_max <= 0 ~ "No"))
+df_2days <- df_2days %>% mutate(Mortality = ifelse(discharge_disposition_name == "Died", "Died", "Alive"))
+
+#table 1 for unique patients
+df_for_demographics <- df_2days[!duplicated(df_2days$pt_study_id),]
+
+df_for_demographics %>% select(edw_adm_age, bmi, gender, ethnicity, charlson_comorbidity_index, pt_immunocomp, Norepinephrine, hosp_day, temperature_avg, heart_rate_avg, mean_arterial_pressure_avg, po2_fio2_ratio_avg, wbc_avg, icu_day, hospital_los_days, total_icu_los_days, discharge_disposition_name) %>% tbl_summary(statistic = list(all_categorical() ~ "{n} ({p}%)"), label=list_of_labels,)
+```
+
+##Change biomarker values to 1/2 lower limit of normal or to maximum
+
+```{r}
+
+#CRP censoring
+data <- df_2days %>% mutate(censored = grepl("^>", CRP), crp_value = as.numeric(gsub("^>", "", CRP)))
+max_val <- max(data$crp_value[!data$censored])
+data <- data %>% mutate(crp_rank_value = ifelse(censored, max_val + 1, crp_value))
+
+#IP10 censoring
+data <- data %>% mutate(right_censored = grepl("^>", IP10), left_censored  = grepl("^<", IP10), IP10_value = as.numeric(gsub("^[><]", "", IP10)))
+
+min_val <- min(data$IP10_value[!data$left_censored & !data$right_censored])
+max_val <- max(data$IP10_value[!data$left_censored & !data$right_censored])
+
+data <- data %>% mutate(IP10_rank_value = case_when(left_censored  ~ min_val - 1, right_censored ~ max_val + 1, TRUE ~ IP10_value))
+
+#TRAIL censoring
+data <- data %>% mutate(right_censored = grepl("^>", TRAIL), left_censored  = grepl("^<", TRAIL), TRAIL_value = as.numeric(gsub("^[><]", "", TRAIL)))
+
+min_val <- min(data$TRAIL_value[!data$left_censored & !data$right_censored])
+max_val <- max(data$TRAIL_value[!data$left_censored & !data$right_censored])
+
+data <- data %>% mutate(TRAIL_rank_value = case_when(left_censored  ~ min_val - 1, right_censored ~ max_val + 1, TRUE ~ TRAIL_value))
+
+# Assign rank values
+min_val <- min(data$IP10_value[!data$left_censored & !data$right_censored])
+max_val <- max(data$IP10_value[!data$left_censored & !data$right_censored])
+
+data <- data %>% mutate(IP10_rank_value = case_when(left_censored  ~ min_val - 1, right_censored ~ max_val + 1, TRUE ~ IP10_value))
+```
+
+##Join dataset and adjudication by BAL dates
+
+```{r}
+SCRIPT_adjudication0625$pt_study_id <- SCRIPT_adjudication0625$SCRIPT_study_ID
+SCRIPT_adjudication0625$pt_study_id <- as.character(SCRIPT_adjudication0625$pt_study_id)
+
+joined <- data |>
+  inner_join(SCRIPT_adjudication0625, by = "pt_study_id", relationship = "many-to-many") |>
+  mutate(date_diff = as.numeric(abs(difftime(bal_dt, Adjudication_episode_BAL_date, units="days")))) |>
+  group_by(pt_study_id, bal_dt) |>
+  slice_min(order_by = date_diff, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+#find samples in which the adjudicated bal is > 3 days outside of the BAL used for the study
+joined_distant_adj <- subset(joined, date_diff > 3)
+
+sample <- joined_distant_adj %>% select(pt_study_id, bal_barcode, Date_of_Blood_Sample_Collection, bal_dt,  Adjudication_episode_BAL_date, Adjudicated_pna_category, Adjudicated_pna_etiology, date_diff)
+
+#update Adjudicated_pna_etiology based on closest adjudications
+joined[joined$Sample_ID == "XXXX", "Adjudicated_pna_etiology"] <- "Bacterial/Etiology defined"
+joined[joined$Sample_ID == "XXXX", "Adjudicated_pna_etiology"] <- "Resolved pneumonia"
+joined[joined$Sample_ID == "XXXX", "Adjudicated_pna_etiology"] <- "Resolved pneumonia"
+joined[joined$Sample_ID == "XXXX", "Adjudicated_pna_etiology"] <- "Indeterminate"
+joined[joined$Sample_ID == "XXXX", "Adjudicated_pna_etiology"] <- "Resolved pneumonia"
+joined[joined$Sample_ID == "XXXX", "Adjudicated_pna_etiology"] <- "Non-viral/Non-bacterial"
+joined[joined$Sample_ID == "XXXX", "Adjudicated_pna_etiology"] <- "Bacterial/Viral co-infection"
+```
+
+##Create column for Bacterial Infection Absent vs Present 
+
+```{r}
+joined <- joined %>% mutate(Bacterial_Infection = case_when(
+# Condition 1: Check the pneumonia etiology column
+Adjudicated_pna_etiology %in% c("Bacterial/Etiology defined", "Culture-negative", "Bacterial/Viral co-infection") ~ "Bacterial Infection Present",
+# Condition 2: Check if any extrapulmonary infection columns are "Checked"
+Extrapulmonary_infection_1 == "Checked" ~ "Bacterial Infection Present",
+Extrapulmonary_infection2 == "Checked" ~ "Bacterial Infection Present",
+Extrapulmonary_infection3 == "Checked" ~ "Bacterial Infection Present",
+# Condition 3: Check if the non-pneumonia infection column is not missing
+!is.na(non_pneu_infection) ~ "Bacterial Infection Present",
+# Default condition: All other rows 
+TRUE ~ "Bacterial Infection Absent"))
+```
+
+##Create column for adjudicated bacterial pneumonia 
+
+```{r}
+joined <- joined %>% mutate(Bacterial_pna = case_when(
+    Adjudicated_pna_etiology == "Bacterial/Etiology defined" ~ "Bacterial Pneumonia",
+    Adjudicated_pna_etiology == "Bacterial/Viral co-infection" ~ "Bacterial Pneumonia",
+    .default = "No Bacterial Pneumonia"))
+```
+
+##Join culture and microbiology results pulled via chart review
+
+```{r}
+joined_with_micro <- left_join(joined, micro_results_113026, by = c("bal_barcode"))
+```
+
+## Barplot
+
+```{r}
+
+df <- joined_with_micro %>% select(MeMed_Sample_Result, Adjudicated_pna_category, Adjudicated_pna_etiology, Bacterial_Infection, Extrapulmonary_infection_1, Extrapulmonary_infection2, Extrapulmonary_infection3, non_pneu_control, non_pneu_infiltrate, non_pneu_infection, Adjudicated_extrapulmonary_infection_for_nonbacterial_cases, adjudicated_respiratory_diagnosis, micro_positive)
+
+library(viridis)
+
+# create factor levels
+df <- df %>% mutate(MeMed_Sample_Result = factor(MeMed_Sample_Result, levels = c(
+        "High Bacterial",
+        "Moderate Bacterial",
+        "Equivocal",
+        "Moderate Viral",
+        "High Viral")))
+
+plot_df <- df %>% count(adjudicated_respiratory_diagnosis, MeMed_Sample_Result)
+
+library(ggplot2)
+library(forcats)
+library(viridis) # Ensure the viridis library is loaded
+
+# Use fct_reorder to sort Etiology by the sum of 'n' for each group
+p <- ggplot(plot_df, aes(x = fct_reorder(adjudicated_respiratory_diagnosis, n, .fun = sum), y = n, fill = MeMed_Sample_Result)) +
+  geom_bar(stat = "identity", position = "stack", width = 0.8) + 
+  coord_flip() +
+  scale_fill_viridis_d(option = "viridis") +
+  labs(
+    title = "Adjudicated Etiologies Pneumonia (or Alternate Diagnosis if Non-Pneumonia)",
+    x = "", 
+    y = "Count",
+    fill = "MeMed Sample Result"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "right",
+    axis.ticks.x = element_blank(),
+    plot.title = element_text(hjust = 0.5, size=12, face="bold"),
+    axis.title = element_text(size = 12), 
+    axis.text = element_text(size = 12, color = "black"), 
+    legend.title = element_text(size = 12), 
+    legend.text = element_text(size = 12))
+
+print(p)
+
+ggsave("etiology_barplot.png", p, width = 9, height = 6, dpi = 300)
+
+```
+
+##ROC Curve
+
+```{r}
+joined_with_micro$MeMed_Numerical_Score <- as.numeric(joined_with_micro$MeMed_Numerical_Score)
+
+set.seed(2026)       # makes the bootstrap CIs reproducible
+
+theme_pub <- theme_minimal() +
+  theme(
+    plot.title    = element_text(hjust = 0.5, size = 12, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5, size = 10),
+    axis.title    = element_text(size = 12),
+    axis.text     = element_text(size = 12, color = "black"),
+    strip.text    = element_text(size = 12, face = "bold"))
+
+## Helper: ROC panel with bootstrap 95% CI band + AUC (95% CI)
+
+make_roc_panel <- function(roc_obj, title, boot_n = 2000) {
+
+  # AUC and its 95% CI (DeLong)
+  auc_val <- as.numeric(auc(roc_obj))
+  ci_auc  <- ci.auc(roc_obj)
+  n_total <- length(roc_obj$cases) + length(roc_obj$controls)
+  print(title); print(auc_val); print(ci_auc)
+
+  # Bootstrap 95% CI of sensitivity at each specificity
+  ci_se_obj <- ci.se(roc_obj,
+                     specificities = seq(0, 1, 0.02),
+                     boot.n = boot_n, progress = "none")
+  ci_df <- data.frame(
+    spec  = as.numeric(rownames(ci_se_obj)),
+    lower = ci_se_obj[, 1],
+    upper = ci_se_obj[, 3]
+  )
+
+  ggroc(roc_obj, colour = "#3b0f70", size = 1.1) +
+    geom_ribbon(data = ci_df,
+                aes(x = spec, ymin = lower, ymax = upper),
+                fill = "#3b0f70", alpha = 0.2, inherit.aes = FALSE) +
+    geom_abline(slope = 1, intercept = 1, linetype = "dashed", colour = "grey60") +
+    annotate("text", x = 0.40, y = 0.10,
+             label = sprintf("AUC = %.3f\n(95%% CI %.3f-%.3f)",
+                             auc_val, ci_auc[1], ci_auc[3]),
+             size = 4) +
+    labs(title = title,
+         subtitle = paste0("n = ", n_total),
+         x = "Specificity", y = "Sensitivity") +
+    coord_equal() +
+    theme_pub}
+
+## ROC 1: Bacterial Pneumonia
+df <- joined_with_micro %>%
+    filter(if_else(Adjudicated_pna_etiology == "Indeterminate" &
+                       Extrapulmonary_infection_1 == "Unchecked",
+                   FALSE, TRUE, missing = TRUE))
+
+df$MeMed_Numerical_Score <- as.numeric(df$MeMed_Numerical_Score)
+
+roc_obj1 <- roc(response  = df$Bacterial_pna,
+                predictor = df$MeMed_Numerical_Score,
+                levels    = c("No Bacterial Pneumonia",      # controls
+                              "Bacterial Pneumonia"),    # cases
+                direction = "<")
+
+roc_plot1 <- make_roc_panel(roc_obj1, "Adjudicated Bacterial Pneumonia\n(All Patients)")
+
+##ROC 2: All patients (minus indeterminate w/o extrapulmonary infection)
+df <- joined_with_micro %>%
+  filter(if_else(Adjudicated_pna_etiology == "Indeterminate" &
+                   Extrapulmonary_infection_1 == "Unchecked",
+                 FALSE, TRUE, missing = TRUE))
+
+df$MeMed_Numerical_Score <- as.numeric(df$MeMed_Numerical_Score)
+
+roc_obj2 <- roc(response  = df$Bacterial_Infection,
+                predictor = df$MeMed_Numerical_Score,
+                levels    = c("Bacterial Infection Absent",      # controls
+                              "Bacterial Infection Present"),    # cases
+                direction = "<")
+
+roc_plot2 <- make_roc_panel(roc_obj2, "Adjudicated Bacterial Infection\n(All Patients)")
+
+## ROC 3: Excluding BAL culture-negative w/o extrapulmonary infection
+df2 <- subset(joined_with_micro, Adjudicated_pna_etiology != "Culture-negative" | is.na(Adjudicated_pna_etiology))
+
+roc_obj3 <- roc(response  = df2$Bacterial_Infection,
+                predictor = df2$MeMed_Numerical_Score,
+                levels    = c("Bacterial Infection Absent",
+                              "Bacterial Infection Present"),
+                direction = "<")
+
+roc_plot3 <- make_roc_panel(roc_obj3, "Adjudicated Bacterial Infection\n(Excluding BAL Culture-Negative)")
+
+## ROC 4: Microbiology positivity
+# NOTE: pROC's levels = c(controls, cases). Your original c("Yes", "No") treated
+#       micro-NEGATIVE as the case. Changed to c("No", "Yes") so "Yes" = case.
+roc_obj4 <- roc(response  = joined_with_micro$micro_positive,
+                predictor = joined_with_micro$MeMed_Numerical_Score,
+                levels    = c("No", "Yes"),
+                direction = "<")
+
+roc_plot4 <- make_roc_panel(roc_obj4, "Microbiologic Positivity without Adjudication")
+
+## Combine the 3 ROC curves into one figure (panels A, B, C)
+roc_combined <- (roc_plot1 | roc_plot2 | roc_plot4) +
+  plot_annotation(
+    title = "ROC Curves for BV Numerical Score",
+    tag_levels = "A",
+    theme = theme(plot.title = element_text(hjust = 0.5, size = 14, face = "bold")))
+
+print(roc_combined)
+ggsave("roc_curves_combined.png", roc_combined, width = 15, height = 5.5, dpi = 300)
+```
+
+## Combine Plots
+
+```{r}
+library(patchwork)
+library(ggplot2)
+
+combined_figure <- wrap_plots(roc_plot, p, p2, p1, ncol = 2) + plot_annotation(tag_levels = "A")
+
+```
+
+##Boxplots for norepinephrine use, mortality
+
+```{r}
+df <- joined_with_micro
+
+make_box_panel <- function(df, group_var, group_title) {
+  df %>%
+    select(group = all_of(group_var), MeMed_Numerical_Score, crp_value, TRAIL_value, IP10_value) %>%
+    filter(!is.na(group)) %>%
+    mutate(
+      across(c(MeMed_Numerical_Score, crp_value, TRAIL_value, IP10_value), as.numeric),
+      group = factor(group)
+    ) %>%
+    pivot_longer(
+      cols = c(MeMed_Numerical_Score, crp_value, TRAIL_value, IP10_value),
+      names_to = "marker",
+      values_to = "value"
+    ) %>%
+    filter(!is.na(value), value > 0) %>% 
+    mutate(
+      marker = factor(
+        marker,
+        levels = c("MeMed_Numerical_Score", "crp_value", "TRAIL_value", "IP10_value"),
+        labels = c("BV Score", "CRP", "TRAIL", "IP-10")
+      )
+    ) %>%
+    ggplot(aes(x = group, y = value, fill = group)) +
+    geom_boxplot(outlier.shape = NA, width = 0.6, alpha = 0.85) +
+    geom_jitter(width = 0.15, size = 1.5, alpha = 0.5) +
+    stat_compare_means(
+      method = "wilcox.test",
+      label = "p.format",
+      label.x.npc = "center",
+      size = 4
+    ) +
+    facet_wrap(~ marker, scales = "free_y", nrow = 1) +
+    scale_fill_manual(values = c("#fe9f6d", "#8c2981")) +
+    scale_y_log10() +
+    labs(
+      title = group_title,
+      x = NULL,
+      y = "Value / Concentration (log10)",
+      fill = group_title
+    ) +
+    theme_pub +
+    theme(legend.position = "none")
+}
+
+box_shock <- make_box_panel(df, "Norepinephrine", "Shock (Norepinephrine)")
+box_mortality <- make_box_panel(df, "Mortality", "Mortality")
+
+box_combined <- (box_shock / box_mortality) + 
+  plot_annotation(tag_levels = "A")
+
+print(box_combined)
+```
+
+##MeMed Score for Differentiating Norepinephrine
+
+```{r}
+tapply(df$MeMed_Numerical_Score, df$Mortality, summary)
+wilcox.test(MeMed_Numerical_Score ~ Mortality, data = df)
+
+tapply(df$MeMed_Numerical_Score, df$Norepinephrine, summary)
+wilcox.test(MeMed_Numerical_Score ~ Norepinephrine, data = df)
+
+#IP10
+tapply(df$IP10_value, df$Mortality, summary)
+wilcox.test(IP10_value ~ Mortality, data = df)
+
+tapply(df$IP10_value, df$Norepinephrine, summary)
+wilcox.test(IP10_value ~ Norepinephrine, data = df)
+
+#TRAIL
+tapply(df$TRAIL_value, df$Mortality, summary)
+wilcox.test(TRAIL_value ~ Mortality, data = df)
+
+tapply(df$TRAIL_value, df$Norepinephrine, summary)
+wilcox.test(TRAIL_value ~ Norepinephrine, data = df)
+
+#CRP
+
+```
+
+##MeMed Score for Differentiating Mortality
+
+```{r}
+df$MeMed_Numerical_Score <- as.numeric(df$MeMed_Numerical_Score)
+
+df %>% group_by(Mortality) %>% summarise(
+    median = median(MeMed_Numerical_Score, na.rm = TRUE),
+    IQR = IQR(MeMed_Numerical_Score, na.rm = TRUE))
+
+wilcox.test(MeMed_Numerical_Score ~ Mortality, data = df)
+```
+
+
