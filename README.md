@@ -1,0 +1,1 @@
+This repository contains the source files, data, and analysis scripts for a manuscript on a pilot prospective observational study correlating blood based diagnostics to BAL-based adjudication of ICU patients with suspected pneumonia.
